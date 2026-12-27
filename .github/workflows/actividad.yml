@@ -1,0 +1,33 @@
+name: Actualizar tarjeta de actividad
+
+on:
+  schedule:
+    - cron: '23 8 * * 1' # lunes, 08:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: actividad
+
+jobs:
+  actualizar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - name: Generar la tarjeta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/generar-actividad.mjs "$GITHUB_REPOSITORY_OWNER" "$RUNNER_TEMP/actividad.svg"
+      # La imagen vive en su propia rama, con un único commit, para no tocar main.
+      - name: Publicar en la rama actividad
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch --orphan actividad
+          cp "$RUNNER_TEMP/actividad.svg" actividad.svg
+          git add actividad.svg
+          git commit -m 'chore: update activity card'
+          git push --force origin actividad
