@@ -15,14 +15,23 @@ jobs:
   actualizar:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      TIENE_TOKEN: ${{ secrets.PROFILE_TOKEN != '' }}
     steps:
+      # github.token no puede leer otros repositorios privados.
+      - name: Avisar si falta el token
+        if: env.TIENE_TOKEN != 'true'
+        run: echo '::warning::Falta el secreto PROFILE_TOKEN; se conserva la tarjeta publicada.'
       - uses: actions/checkout@v6
+        if: env.TIENE_TOKEN == 'true'
       - name: Generar la tarjeta
+        if: env.TIENE_TOKEN == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.PROFILE_TOKEN }}
         run: node scripts/generar-actividad.mjs "$GITHUB_REPOSITORY_OWNER" "$RUNNER_TEMP/actividad.svg"
       # La imagen vive en su propia rama, con un único commit, para no tocar main.
       - name: Publicar en la rama actividad
+        if: env.TIENE_TOKEN == 'true'
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'

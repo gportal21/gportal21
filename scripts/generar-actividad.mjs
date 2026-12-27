@@ -1,10 +1,12 @@
-// Genera la tarjeta de actividad del perfil usando solo datos públicos de GitHub.
+// Genera la tarjeta de actividad del perfil con repositorios públicos y privados.
+// Los nombres de los privados no deben aparecer en el SVG, los logs ni los errores.
 // Uso: GH_TOKEN=... node scripts/generar-actividad.mjs <usuario> <salida.svg>
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 
 const [login, output] = process.argv.slice(2)
 if (!login || !output) throw new Error('Uso: node scripts/generar-actividad.mjs <usuario> <salida.svg>')
+if (!process.env.GH_TOKEN) throw new Error('Falta GH_TOKEN con acceso a los repositorios privados')
 
 const DAY = 86_400_000
 const today = Date.parse(new Date().toISOString().slice(0, 10))
@@ -12,15 +14,20 @@ const start = today - 364 * DAY
 const iso = time => new Date(time).toISOString().slice(0, 10)
 
 async function get(url, headers = {}) {
-  const response = await fetch(url, { headers, signal: AbortSignal.timeout(30_000) })
-  if (!response.ok) throw new Error(`GitHub devolvió ${response.status} en ${url}`)
-  return response
+  for (let attempt = 1; ; attempt++) {
+    const response = await fetch(url, { headers, signal: AbortSignal.timeout(30_000) })
+    if (response.ok) return response
+    const retryable = [403, 429].includes(response.status) || response.status >= 500
+    if (!retryable || attempt === 4) {
+      throw Object.assign(new Error(`GitHub devolvió ${response.status}`), { status: response.status })
+    }
+    await new Promise(resolve => setTimeout(resolve, response.status >= 500 ? 2_000 : 60_000))
+  }
 }
 
 async function api(path, params = {}) {
   const url = `https://api.github.com${path}?${new URLSearchParams(params)}`
-  const headers = { Accept: 'application/vnd.github+json' }
-  if (process.env.GH_TOKEN) headers.Authorization = `Bearer ${process.env.GH_TOKEN}`
+  const headers = { Accept: 'application/vnd.github+json', Authorization: `Bearer ${process.env.GH_TOKEN}` }
   return (await get(url, headers)).json()
 }
 
@@ -43,30 +50,53 @@ async function fetchDailyCounts() {
   })
 }
 
-async function fetchCommits() {
-  const q = `author:${login} is:public author-date:${iso(start)}..${iso(today)}`
-  const commits = []
-  for (let page = 1; ; page++) {
-    const result = await api('/search/commits', { q, per_page: 100, page })
-    if (result.incomplete_results || result.total_count > 1000) {
-      throw new Error('La búsqueda de commits está incompleta o supera los 1000 resultados')
+// Se leen de cada repositorio porque la búsqueda global de commits agota su límite enseguida.
+async function fetchCommits(repos) {
+  const found = new Map()
+  const queue = repos.filter(r => !r.fork && Date.parse(r.pushed_at) >= start)
+  await Promise.all(Array.from({ length: 6 }, async () => {
+    for (let repo; (repo = queue.shift());) {
+      for (let page = 1; ; page++) {
+        const batch = await api(`/repos/${repo.full_name}/commits`, {
+          author: login, since: iso(start) + 'T00:00:00Z', per_page: 100, page,
+        }).catch(error => {
+          if (error.status === 409) return [] // repositorio vacío
+          throw error
+        })
+        for (const { sha, commit } of batch) {
+          if (Date.parse(commit.author.date) >= start) found.set(sha, { repository: repo, commit })
+        }
+        if (batch.length < 100) break
+      }
     }
-    commits.push(...result.items)
-    if (!result.items.length || commits.length >= result.total_count) return commits
-  }
+  }))
+  return [...found.values()]
 }
 
 async function fetchPullRequestCount() {
-  const q = `author:${login} is:public is:pr created:${iso(start)}..${iso(today)}`
+  const q = `author:${login} is:pr created:${iso(start)}..${iso(today)}`
   const result = await api('/search/issues', { q, per_page: 1 })
   if (result.incomplete_results) throw new Error('La búsqueda de pull requests está incompleta')
   return result.total_count
 }
 
-async function fetchLanguages() {
-  const repos = await api(`/users/${login}/repos`, { type: 'owner', per_page: 100 })
+async function fetchRepos() {
+  const repos = []
+  for (let page = 1; ; page++) {
+    const batch = await api('/user/repos', {
+      affiliation: 'owner,collaborator,organization_member', per_page: 100, page,
+    })
+    repos.push(...batch)
+    if (batch.length < 100) return repos
+  }
+}
+
+// Cuentan los repositorios propios y aquellos con commits míos en el periodo; los forks no.
+async function fetchLanguages(repos, commits) {
+  const worked = new Set(commits.map(c => c.repository.full_name))
   const bytes = {}
-  for (const repo of repos.filter(r => !r.fork && !r.private)) {
+  for (const repo of repos) {
+    if (repo.fork || (repo.owner.login !== login && !worked.has(repo.full_name))) continue
     for (const [name, size] of Object.entries(await api(`/repos/${repo.full_name}/languages`))) {
       bytes[name] = (bytes[name] ?? 0) + size
     }
@@ -74,9 +104,14 @@ async function fetchLanguages() {
   return Object.entries(bytes).sort((a, b) => b[1] - a[1])
 }
 
-const [daily, commits, pullRequests, languages] = await Promise.all([
-  fetchDailyCounts(), fetchCommits(), fetchPullRequestCount(), fetchLanguages(),
+const viewer = await api('/user')
+if (viewer.login !== login) throw new Error('El token no pertenece al usuario de la tarjeta')
+const repos = await fetchRepos()
+if (!repos.some(r => r.private)) throw new Error('El token no tiene acceso a repositorios privados')
+const [daily, commits, pullRequests] = await Promise.all([
+  fetchDailyCounts(), fetchCommits(repos), fetchPullRequestCount(),
 ])
+const languages = await fetchLanguages(repos, commits)
 
 // Cálculos
 const runs = daily.reduce((acc, n) => [...acc, n ? (acc.at(-1) ?? 0) + 1 : 0], [])
@@ -91,7 +126,9 @@ daily.forEach((n, i) => { weeks[weekOf(i)] += n })
 const repoCounts = {}
 const grid = Array.from({ length: 7 }, () => Array(24).fill(0))
 for (const { repository, commit } of commits) {
-  repoCounts[repository.full_name] = (repoCounts[repository.full_name] ?? 0) + 1
+  // Solo se nombra un repositorio si GitHub confirma que es público.
+  const name = repository.private === false ? repository.full_name : 'Repositorios privados'
+  repoCounts[name] = (repoCounts[name] ?? 0) + 1
   const when = new Date(commit.author.date)
   grid[mondayIndex(when)][when.getUTCHours()]++
 }
@@ -124,7 +161,7 @@ for (const [x, y, w, h] of [[14, 14, 932, 262], [14, 288, 460, 246], [486, 288, 
 
 const metrics = [
   [fmt(total), 'Contribuciones'], [fmt(daily.filter(Boolean).length), 'Días activos'],
-  [`${current} d`, 'Racha actual'], [`${longest} d`, 'Mejor racha'], [fmt(pullRequests), 'Pull requests públicos'],
+  [`${current} d`, 'Racha actual'], [`${longest} d`, 'Mejor racha'], [fmt(pullRequests), 'Pull requests'],
 ]
 metrics.forEach(([value, name], i) => {
   label(39 + i * 181, 67, value, 'font-size="32" font-weight="650"')
@@ -144,7 +181,7 @@ for (let i = 0; i < 352; i++) {
   }
 }
 
-small(39, 222, 'Lenguajes en mis repositorios públicos')
+small(39, 222, 'Lenguajes en los repositorios donde trabajo')
 const byteTotal = languages.reduce((sum, [, n]) => sum + n, 0)
 const shown = languages.slice(0, 4)
 const rest = byteTotal - shown.reduce((sum, [, n]) => sum + n, 0)
@@ -163,7 +200,7 @@ shown.forEach(([name, n], i) => {
 })
 
 title(38, 322, 'Dónde hago commits')
-small(450, 322, 'Repositorios públicos', 'end')
+small(450, 322, 'Públicos y privados', 'end')
 topRepos.forEach(([name, n], i) => {
   const y = 352 + i * 31
   const short = name.startsWith(`${login}/`) ? name.slice(login.length + 1) : name
@@ -172,7 +209,7 @@ topRepos.forEach(([name, n], i) => {
   box(38, y + 6, 412, 4, 2, C.track)
   box(38, y + 6, 412 * n / topRepos[0][1], 4, 2, C.green)
 })
-small(38, 514, `${fmt(commits.length)} commits públicos indexados en total`)
+small(38, 514, `${fmt(commits.length)} commits analizados en total`)
 
 title(510, 322, 'Cuándo hago commits')
 small(922, 322, 'UTC', 'end')
@@ -187,11 +224,11 @@ small(510, 514, `Hora más activa · ${String(peak).padStart(2, '0')}:00`)
 
 const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="549" viewBox="0 0 960 549" role="img" aria-labelledby="title desc">
 <title id="title">Actividad en GitHub de ${esc(login)}</title>
-<desc id="desc">${fmt(total)} contribuciones en los últimos 365 días. ${fmt(commits.length)} commits públicos indexados en la distribución.</desc>
+<desc id="desc">${fmt(total)} contribuciones en los últimos 365 días. ${fmt(commits.length)} commits analizados en la distribución.</desc>
 <g font-family="system-ui, Segoe UI, sans-serif" font-size="14" fill="#e6edf3">
 ${out.join('\n')}
 </g></svg>
 `
 await mkdir(dirname(output), { recursive: true })
 await writeFile(output, svg, 'utf8')
-console.log({ total, activos: daily.filter(Boolean).length, current, longest, pullRequests, commits: commits.length, topRepos, languages, peak })
+console.log({ total, pullRequests, commits: commits.length })
